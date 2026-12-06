@@ -8,6 +8,12 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.database.ContentObserver
 import android.graphics.Color
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.ColorFilter
+import android.graphics.PixelFormat
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.StateListDrawable
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -21,6 +27,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -36,6 +43,10 @@ class MainActivity : Activity() {
     private var page = 0
     private var filter = 0
     private var search = ""
+    private var selectedOnly = false
+    private val selectedApps = mutableSetOf<String>()
+    private val visibleChecks = mutableMapOf<String, MutableList<CheckBox>>()
+    private var selectionSummary: TextView? = null
     private var items = emptyList<ServiceItem>()
     private var checkedAt = 0L
     private var shizuku = false
@@ -61,6 +72,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         dark = prefs.getBoolean("dark", true)
+        selectedApps.addAll(prefs.getStringSet("selected_apps", emptySet()) ?: emptySet())
         page = savedInstanceState?.getInt("page") ?: 0
         build()
         refresh()
@@ -89,7 +101,7 @@ class MainActivity : Activity() {
             val flags = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             window.insetsController?.setSystemBarsAppearance(if (dark) 0 else flags, flags)
         }
-        root = column().apply { setBackgroundColor(this@MainActivity.background) }
+        root = column().apply { background = sceneBackground() }
         // Android 15+ draws edge-to-edge; respect the system bar and cutout insets.
         root.setOnApplyWindowInsetsListener { view, insets ->
             if (android.os.Build.VERSION.SDK_INT >= 30) {
@@ -108,13 +120,13 @@ class MainActivity : Activity() {
         body = column().apply { setPadding(dp(16), dp(6), dp(16), dp(18)) }
         scroll.addView(body)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), dp(8)); setBackgroundColor(surface) }
-        root.addView(nav)
+        nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), dp(8)); background = glass(20) }
+        root.addView(nav, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(12), dp(4), dp(12), dp(8)) })
         renderPage()
     }
 
     private fun renderPage() {
-        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null
+        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; visibleChecks.clear()
         listOf("Painel", "Serviços", "Ajustes").forEachIndexed { index, name ->
             val selected = page == index
             val b = Button(this).apply {
@@ -148,6 +160,11 @@ class MainActivity : Activity() {
         grid.addView(metric("Acessibilidade", acc), LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
         grid.addView(metric("Notificações", not), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
         body.addView(grid, gap())
+        val chosen = card()
+        chosen.addView(txt("APLICATIVOS SELECIONADOS", 11, green, true))
+        chosen.addView(txt("${selectedApps.size}", 28, primary, true))
+        chosen.addView(txt("Lista pessoal de acompanhamento", 13, muted))
+        body.addView(chosen, gap())
         body.addView(action("Atualizar diagnóstico") { refresh() }, gap())
         body.addView(action("Ver todos os serviços", false) { page = 1; renderPage() }, gap())
         val note = card()
@@ -165,12 +182,12 @@ class MainActivity : Activity() {
     }
 
     private fun servicesPage() {
-        title("Serviços especiais", "Consulte os serviços declarados e suas autorizações.")
+        title("Serviços especiais", "Marque com X os aplicativos que deseja acompanhar. A seleção não altera permissões.")
         val input = EditText(this).apply {
             hint = "Buscar aplicativo ou pacote"
             setHintTextColor(muted); setTextColor(primary); textSize = 15f
             setSingleLine(true); setText(search)
-            setPadding(dp(14), dp(10), dp(14), dp(10)); background = rounded(surface, 14, border)
+            setPadding(dp(14), dp(10), dp(14), dp(10)); background = glass(14)
         }
         body.addView(input, gap())
         val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -179,6 +196,16 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams(0, -2, 1f))
         }
         body.addView(tabs, gap())
+        val only = CheckBox(this).apply {
+            text = "Mostrar apenas selecionados"
+            setTextColor(primary)
+            buttonTintList = ColorStateList.valueOf(green)
+            isChecked = selectedOnly
+            setOnCheckedChangeListener { _, checked -> selectedOnly = checked; renderList() }
+        }
+        body.addView(only)
+        selectionSummary = txt("", 13, green, true)
+        body.addView(selectionSummary, gap())
         overview = txt(timeText(), 12, muted)
         body.addView(overview, gap())
         list = column()
@@ -201,14 +228,35 @@ class MainActivity : Activity() {
     private fun renderList() {
         val container = list ?: return
         container.removeAllViews()
+        visibleChecks.clear()
+        updateSelectionSummary()
         val shown = items.filter {
             (filter == 0 || it.type == if (filter == 1) "Acessibilidade" else "Notificações") &&
+                (!selectedOnly || it.component.packageName in selectedApps) &&
                 (it.label.contains(search, true) || it.component.flattenToShortString().contains(search, true))
         }.sortedWith(compareByDescending<ServiceItem> { it.enabled == true }.thenBy { it.label.lowercase() })
-        if (shown.isEmpty()) container.addView(txt(if (readFailed) "Não foi possível consultar todos os serviços." else "Nenhum serviço encontrado.", 15, muted))
+        if (shown.isEmpty()) container.addView(txt(if (readFailed) "Não foi possível consultar todos os serviços." else if (selectedOnly) "Nenhum aplicativo selecionado neste filtro." else "Nenhum serviço encontrado.", 15, muted))
         shown.forEach { item ->
             val tile = card()
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val pkg = item.component.packageName
+            val check = CheckBox(this).apply {
+                buttonDrawable = selectionDrawable()
+                buttonTintList = null
+                contentDescription = "Acompanhar ${item.label}"
+                isChecked = pkg in selectedApps
+                minWidth = dp(48)
+                minHeight = dp(48)
+                setOnClickListener {
+                    if (isChecked) selectedApps.add(pkg) else selectedApps.remove(pkg)
+                    prefs.edit().putStringSet("selected_apps", selectedApps.toSet()).apply()
+                    visibleChecks[pkg]?.forEach { it.isChecked = isChecked }
+                    updateSelectionSummary()
+                    if (selectedOnly && !isChecked) renderList()
+                }
+            }
+            visibleChecks.getOrPut(pkg) { mutableListOf() }.add(check)
+            line.addView(check, LinearLayout.LayoutParams(dp(48), dp(48)))
             val icon = ImageView(this).apply {
                 try { setImageDrawable(packageManager.getApplicationIcon(item.component.packageName)) } catch (_: Exception) { setImageResource(android.R.drawable.sym_def_app_icon) }
                 contentDescription = null
@@ -224,6 +272,44 @@ class MainActivity : Activity() {
             tile.addView(txt(item.component.className, 11, muted))
             container.addView(tile, gap())
         }
+    }
+
+    private fun updateSelectionSummary() {
+        selectionSummary?.text = "${selectedApps.size} aplicativo(s) selecionado(s)"
+    }
+
+    private fun selectionDrawable() = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_checked), squareMark(true))
+        addState(intArrayOf(), squareMark(false))
+    }
+
+    private fun squareMark(checked: Boolean): Drawable = object : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun getIntrinsicWidth() = dp(28)
+        override fun getIntrinsicHeight() = dp(28)
+        override fun draw(canvas: Canvas) {
+            val inset = dp(2).toFloat()
+            val l = bounds.left + inset; val t = bounds.top + inset
+            val r = bounds.right - inset; val b = bounds.bottom - inset
+            paint.style = Paint.Style.FILL
+            paint.color = if (checked) green else Color.TRANSPARENT
+            canvas.drawRoundRect(l, t, r, b, dp(4).toFloat(), dp(4).toFloat(), paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dp(2).toFloat()
+            paint.color = if (checked) green else muted
+            canvas.drawRoundRect(l, t, r, b, dp(4).toFloat(), dp(4).toFloat(), paint)
+            if (checked) {
+                paint.color = this@MainActivity.background
+                paint.strokeCap = Paint.Cap.ROUND
+                val pad = dp(6).toFloat()
+                canvas.drawLine(l + pad, t + pad, r - pad, b - pad, paint)
+                canvas.drawLine(r - pad, t + pad, l + pad, b - pad, paint)
+            }
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+        @Suppress("DEPRECATION")
+        override fun getOpacity() = PixelFormat.TRANSLUCENT
     }
 
     private fun settingsPage() {
@@ -292,7 +378,24 @@ class MainActivity : Activity() {
     private fun rounded(fill: Int, radius: Int, stroke: Int = fill) = GradientDrawable().apply {
         setColor(fill); cornerRadius = dp(radius).toFloat(); setStroke(dp(1), stroke)
     }
-    private fun card() = column().apply { background = rounded(surface, 16, border); setPadding(dp(16), dp(15), dp(16), dp(15)) }
+    private fun sceneBackground() = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        if (dark) intArrayOf(Color.rgb(7, 10, 8), Color.rgb(16, 35, 24), Color.rgb(8, 12, 10))
+        else intArrayOf(Color.WHITE, Color.rgb(225, 243, 232), Color.rgb(246, 249, 247))
+    )
+    // Translucent layered glass: no real-time blur or expensive custom effects.
+    private fun glass(radius: Int) = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        if (dark) intArrayOf(Color.argb(216, 38, 54, 45), Color.argb(185, 20, 27, 23))
+        else intArrayOf(Color.argb(238, 255, 255, 255), Color.argb(190, 238, 249, 242))
+    ).apply {
+        cornerRadius = dp(radius).toFloat()
+        setStroke(dp(1), if (dark) Color.argb(180, 96, 139, 113) else Color.argb(210, 180, 210, 190))
+    }
+    private fun card() = column().apply {
+        background = glass(19)
+        setPadding(dp(16), dp(15), dp(16), dp(15))
+    }
     private fun txt(value: String, size: Int, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value; textSize = size.toFloat(); setTextColor(color)
         if (bold) typeface = Typeface.DEFAULT_BOLD
