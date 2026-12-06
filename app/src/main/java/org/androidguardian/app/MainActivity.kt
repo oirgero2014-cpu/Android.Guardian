@@ -310,11 +310,6 @@ class MainActivity : Activity() {
             visibleChecks.getOrPut(pkg) { mutableListOf() }.add(check)
             line.addView(check, LinearLayout.LayoutParams(dp(48), dp(48)))
             val icon = ImageView(this).apply {
-                try { setImageDrawable(packageManager.getApplicationIcon(item.component.packageName)) } catch (_: Exception) { setImageResource(android.R.drawable.sym_def_app_icon) }
-                contentDescription = null
-            }
-            line.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(12) })
-            val icon = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setImageDrawable(try { packageManager.getApplicationIcon(pkg) } catch (_: Exception) { packageManager.defaultActivityIcon })
                 contentDescription = null
