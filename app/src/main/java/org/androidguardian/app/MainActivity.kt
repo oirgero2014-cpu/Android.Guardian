@@ -1,6 +1,10 @@
 package org.androidguardian.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.AlertDialog
+import android.net.Uri
+import android.view.accessibility.AccessibilityManager
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
@@ -127,7 +131,7 @@ class MainActivity : Activity() {
 
     private fun renderPage() {
         body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; visibleChecks.clear()
-        listOf("Painel", "Serviços", "Ajustes").forEachIndexed { index, name ->
+        listOf("Painel", "Serviços", "Ajustes", "Ajuda").forEachIndexed { index, name ->
             val selected = page == index
             val b = Button(this).apply {
                 text = name; isAllCaps = false; textSize = 14f
@@ -141,7 +145,8 @@ class MainActivity : Activity() {
         when (page) {
             0 -> panel()
             1 -> servicesPage()
-            else -> settingsPage()
+            2 -> settingsPage()
+            else -> helpPage()
         }
     }
 
@@ -270,8 +275,106 @@ class MainActivity : Activity() {
             val label = when (item.enabled) { true -> "●  Autorizado"; false -> "○  Não autorizado"; null -> "—  Estado desconhecido" }
             tile.addView(txt("${item.type}  •  $label", 13, if (item.enabled == true) green else amber, true).apply { setPadding(0, dp(10), 0, 0) })
             tile.addView(txt(item.component.className, 11, muted))
+            tile.addView(action("ⓘ  Entender este aplicativo", false) { showAppGuide(item) })
             container.addView(tile, gap())
         }
+    }
+
+    private fun helpPage() {
+        title("Central de ajuda", "Aprenda a usar o Guardian e entenda as permissões especiais.")
+        helpCard("1. Escolher aplicativos",
+            "Abra Serviços e marque o quadradinho com X ao lado dos aplicativos que deseja acompanhar. O filtro de selecionados ajuda a encontrar sua lista. A seleção fica salva neste aparelho.")
+        helpCard("2. Acessibilidade",
+            "Um serviço de acessibilidade pode ajudar na leitura de tela, interação assistida ou automação, conforme as capacidades declaradas pelo desenvolvedor. Autorizar o serviço não prova que ele está conectado ou funcionando.")
+        helpCard("3. Acesso a notificações",
+            "Permite que um serviço autorizado receba informações sobre notificações e suas alterações. Dependendo do serviço, também pode permitir ações sobre elas. É diferente da autorização para o aplicativo enviar as próprias notificações.")
+        helpCard("4. Interpretar os estados",
+            "Autorizado: consta nas configurações de permissões. Não autorizado: não consta. Desconhecido: não foi possível consultar. Se um aplicativo autorizado não funciona, consulte suas configurações e as de bateria do aparelho.")
+        helpCard("5. Shizuku",
+            "É uma ponte para acesso autorizado a certas APIs do Android. Quando aparece conectado, o Guardian detectou o serviço; isso não significa que tenha privilégios de root. Esta versão apenas consulta estados e não executa comandos privilegiados.")
+        helpCard("6. Segurança e limites",
+            "O Guardian não lê o conteúdo de mensagens, não registra toques, não altera permissões e não impede desativações do sistema. O diagnóstico é atualizado enquanto o Guardian está aberto; ainda não há monitoramento contínuo em segundo plano.")
+        helpCard("7. Exemplo prático",
+            "Se o painel de volume ou um leitor de tela parar de funcionar, consulte o respectivo serviço. Se estiver autorizado, o problema também pode envolver a conexão do serviço, uma falha do aplicativo ou restrições de bateria. O estado da autorização sozinho não identifica a causa.")
+        body.addView(action("Abrir lista de serviços") { page = 1; renderPage() }, gap())
+        body.addView(action("Abrir ajustes do Guardian", false) { page = 2; renderPage() }, gap())
+    }
+
+    private fun helpCard(heading: String, description: String) {
+        val panel = card()
+        panel.addView(txt(heading, 17, green, true))
+        panel.addView(txt(description, 14, primary).apply { setPadding(0, dp(6), 0, 0) })
+        body.addView(panel, gap())
+    }
+
+    private fun showAppGuide(item: ServiceItem) {
+        val pm = packageManager
+        val pkg = item.component.packageName
+        val applicationLabel = try { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() } catch (_: Exception) { item.label }
+        val scroll = ScrollView(this)
+        val panel = column().apply { background = sceneBackground(); setPadding(dp(20), dp(18), dp(20), dp(18)) }
+        scroll.addView(panel)
+        fun section(heading: String, description: String) {
+            val entry = card()
+            entry.addView(txt(heading, 16, green, true))
+            entry.addView(txt(description, 14, primary).apply { setPadding(0, dp(6), 0, 0) })
+            panel.addView(entry, gap())
+        }
+        panel.addView(txt(applicationLabel, 23, primary, true))
+        panel.addView(txt(pkg, 12, muted), gap())
+        val related = items.filter { it.component.packageName == pkg }
+        val states = related.joinToString("\n") { service ->
+            val state = when (service.enabled) { true -> "Autorizado"; false -> "Não autorizado"; null -> "Desconhecido" }
+            "${service.label} • ${service.type}: $state"
+        }
+        section("Serviços encontrados", states.ifBlank { "Nenhum serviço identificado." })
+        var description: String? = null
+        val capabilities = mutableListOf<String>()
+        if (item.type == "Acessibilidade") {
+            try {
+                val manager = getSystemService(AccessibilityManager::class.java)
+                val service = manager?.installedAccessibilityServiceList?.firstOrNull {
+                    val info = it.resolveInfo.serviceInfo
+                    info != null && ComponentName(info.packageName, info.name) == item.component
+                }
+                description = service?.loadDescription(pm)?.takeIf { it.isNotBlank() }
+                if (service != null) {
+                    val bits = service.capabilities
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT != 0) capabilities.add("Consultar conteúdo das janelas")
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS != 0) capabilities.add("Solicitar filtragem de teclas")
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES != 0) capabilities.add("Executar gestos na tela")
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_CONTROL_MAGNIFICATION != 0) capabilities.add("Controlar ampliação de tela")
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_TOUCH_EXPLORATION != 0) capabilities.add("Solicitar exploração por toque")
+                    if (bits and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT != 0) capabilities.add("Capturar imagem da tela, conforme limites do Android")
+                }
+            } catch (_: Exception) { }
+        }
+        if (description == null) {
+            description = try {
+                @Suppress("DEPRECATION")
+                val info = pm.getServiceInfo(item.component, 0)
+                if (info.descriptionRes != 0) pm.getText(pkg, info.descriptionRes, info.applicationInfo)?.toString()?.takeIf { it.isNotBlank() } else null
+            } catch (_: Exception) { null }
+        }
+        section("Descrição do desenvolvedor", description ?: "Este serviço não disponibilizou uma descrição ao Guardian. Consulte o aplicativo para informações específicas.")
+        if (item.type == "Acessibilidade") {
+            section("O que pode fazer", if (capabilities.isNotEmpty()) capabilities.joinToString("\n") { "• $it" } else "Nenhuma das capacidades verificadas foi identificada. Isso não significa que o serviço não tenha outras funções.")
+        } else {
+            section("O que pode fazer", "Um serviço de notificações autorizado pode receber informações sobre notificações disponíveis ao sistema e suas alterações. O funcionamento exato depende do aplicativo.")
+        }
+        section("O que não podemos confirmar", "O Guardian não verifica todas as funções internas deste aplicativo, nem se ele está executando cada capacidade. Autorização não comprova que o serviço esteja funcionando. Não é uma auditoria de segurança do aplicativo.")
+        val dialog = AlertDialog.Builder(this, if (dark) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setView(scroll).setPositiveButton("Fechar", null).create()
+        panel.addView(action("Configurações da permissão", false) {
+            dialog.dismiss()
+            openSettings(if (item.type == "Acessibilidade") Settings.ACTION_ACCESSIBILITY_SETTINGS else Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+        }, gap())
+        panel.addView(action("Informações do aplicativo", false) {
+            dialog.dismiss()
+            try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))) }
+            catch (_: Exception) { android.widget.Toast.makeText(this, "Configuração indisponível", android.widget.Toast.LENGTH_SHORT).show() }
+        }, gap())
+        dialog.show()
     }
 
     private fun updateSelectionSummary() {
