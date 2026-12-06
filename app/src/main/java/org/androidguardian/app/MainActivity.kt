@@ -55,6 +55,12 @@ class MainActivity : Activity() {
     private var checkedAt = 0L
     private var shizuku = false
     private var readFailed = false
+    private var allowAccessibility = false
+    private var allowNotifications = false
+    private var allowShizukuStatus = false
+    private var started = false
+    private var lastAlert: String? = null
+    private var alertText: TextView? = null
     private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
     private lateinit var nav: LinearLayout
@@ -77,7 +83,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         dark = prefs.getBoolean("dark", true)
         selectedApps.addAll(prefs.getStringSet("selected_apps", emptySet()) ?: emptySet())
-        page = savedInstanceState?.getInt("page") ?: 0
+        allowAccessibility = prefs.getBoolean("allow_accessibility_diagnosis", false)
+        allowNotifications = prefs.getBoolean("allow_notification_diagnosis", false)
+        allowShizukuStatus = prefs.getBoolean("allow_shizuku_status", false)
+        page = savedInstanceState?.getInt("page") ?: if (prefs.getBoolean("consent_seen", false)) 0 else 4
         build()
         refresh()
     }
@@ -89,14 +98,21 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        started = true
+        registerObservers()
+    }
+
+    private fun registerObservers() {
+        contentResolver.unregisterContentObserver(observer)
+        if (!started) return
         try {
-            contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, observer)
-            contentResolver.registerContentObserver(Settings.Secure.getUriFor("enabled_notification_listeners"), false, observer)
+            if (allowAccessibility) contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), false, observer)
+            if (allowNotifications) contentResolver.registerContentObserver(Settings.Secure.getUriFor("enabled_notification_listeners"), false, observer)
         } catch (_: SecurityException) { }
     }
 
     override fun onResume() { super.onResume(); if (::root.isInitialized) refresh() }
-    override fun onStop() { contentResolver.unregisterContentObserver(observer); super.onStop() }
+    override fun onStop() { started = false; contentResolver.unregisterContentObserver(observer); super.onStop() }
 
     private fun build() {
         window.statusBarColor = background
@@ -130,7 +146,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderPage() {
-        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; visibleChecks.clear()
+        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; alertText = null; visibleChecks.clear()
         listOf("Painel", "Serviços", "Ajustes", "Ajuda").forEachIndexed { index, name ->
             val selected = page == index
             val b = Button(this).apply {
@@ -138,7 +154,7 @@ class MainActivity : Activity() {
                 setTextColor(if (selected) this@MainActivity.background else muted)
                 backgroundTintList = ColorStateList.valueOf(if (selected) green else surface)
                 minHeight = dp(48)
-                setOnClickListener { page = index; renderPage() }
+                setOnClickListener { val wasConsent = page == 4; page = index; if (wasConsent) { prefs.edit().putBoolean("consent_seen", true).apply(); renderPage(); refresh() } else renderPage() }
             }
             nav.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
         }
@@ -146,7 +162,8 @@ class MainActivity : Activity() {
             0 -> panel()
             1 -> servicesPage()
             2 -> settingsPage()
-            else -> helpPage()
+            3 -> helpPage()
+            else -> consentPage()
         }
     }
 
@@ -155,10 +172,12 @@ class MainActivity : Activity() {
         overview = txt("", 13, muted)
         val hero = card()
         hero.addView(txt("ESTADO DO DISPOSITIVO", 11, green, true))
-        hero.addView(txt(if (shizuku) "Shizuku conectado" else "Shizuku desconectado", 23, primary, true))
-        hero.addView(txt(if (shizuku) "Serviço disponível para integração." else "O diagnóstico básico continua disponível.", 13, muted))
+        hero.addView(txt(if (!allowShizukuStatus) "Consulta Shizuku desativada" else if (shizuku) "Shizuku conectado" else "Shizuku desconectado", 23, primary, true))
+        hero.addView(txt(if (!allowShizukuStatus) "Você pode autorizar a consulta em Ajustes." else if (shizuku) "Serviço disponível para integração." else "O diagnóstico básico continua disponível.", 13, muted))
         hero.addView(overview)
         body.addView(hero, gap())
+        addAlertPanel()
+        body.addView(action("Minhas escolhas de privacidade", false) { page = 4; renderPage() }, gap())
         val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val acc = items.filter { it.type == "Acessibilidade" }
         val not = items.filter { it.type == "Notificações" }
@@ -181,13 +200,19 @@ class MainActivity : Activity() {
 
     private fun metric(label: String, values: List<ServiceItem>): LinearLayout = card().apply {
         addView(txt(label, 13, muted, true))
-        val unknown = readFailed || values.any { it.enabled == null }
+        val allowed = if (label == "Acessibilidade") allowAccessibility else allowNotifications
+        val unknown = !allowed || readFailed || values.any { it.enabled == null }
         addView(txt(if (unknown) "—" else "${values.count { it.enabled == true }}/${values.size}", 28, green, true))
-        addView(txt(if (unknown) "Leitura indisponível" else "Autorizados", 12, muted))
+        addView(txt(if (!allowed) "Consulta não permitida" else if (unknown) "Leitura indisponível" else "Autorizados", 12, muted))
     }
 
     private fun servicesPage() {
         title("Serviços especiais", "Marque com X os aplicativos que deseja acompanhar. A seleção não altera permissões.")
+        addAlertPanel()
+        if (!allowAccessibility || !allowNotifications) {
+            body.addView(txt("Uma ou mais consultas estão desativadas por sua escolha.", 13, muted))
+            body.addView(action("Revisar minhas escolhas", false) { page = 4; renderPage() }, gap())
+        }
         val input = EditText(this).apply {
             hint = "Buscar aplicativo ou pacote"
             setHintTextColor(muted); setTextColor(primary); textSize = 15f
@@ -282,6 +307,8 @@ class MainActivity : Activity() {
 
     private fun helpPage() {
         title("Central de ajuda", "Aprenda a usar o Guardian e entenda as permissões especiais.")
+        helpCard("0. Sua decisão vem primeiro",
+            "Você escolhe se o Guardian pode consultar acessibilidade, acesso a notificações e disponibilidade do Shizuku. As opções começam desligadas; podem ser alteradas a qualquer momento em Ajustes. Autorizar a consulta não concede nem restaura permissões de outros aplicativos.")
         helpCard("1. Escolher aplicativos",
             "Abra Serviços e marque o quadradinho com X ao lado dos aplicativos que deseja acompanhar. O filtro de selecionados ajuda a encontrar sua lista. A seleção fica salva neste aparelho.")
         helpCard("2. Acessibilidade",
@@ -367,7 +394,7 @@ class MainActivity : Activity() {
             .setView(scroll).setPositiveButton("Fechar", null).create()
         panel.addView(action("Configurações da permissão", false) {
             dialog.dismiss()
-            openSettings(if (item.type == "Acessibilidade") Settings.ACTION_ACCESSIBILITY_SETTINGS else Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+            reviewSystemPermission(item.type == "Acessibilidade")
         }, gap())
         panel.addView(action("Informações do aplicativo", false) {
             dialog.dismiss()
@@ -415,18 +442,82 @@ class MainActivity : Activity() {
         override fun getOpacity() = PixelFormat.TRANSLUCENT
     }
 
+    private fun consentPage() {
+        title("Você está no controle", "Escolha o que o Android Guardian pode consultar. Nenhuma opção é obrigatória.")
+        helpCard("Nosso objetivo", "Acompanhar aplicativos que dependem de permissões especiais e identificar quando uma autorização muda. Nesta versão, a consulta é local e funciona enquanto o Guardian está aberto. Ele não intercepta decisões de segurança do Android nem reativa permissões automaticamente.")
+        consentCard("Acessibilidade", "Consulta quais serviços estão instalados e autorizados. Quando autorizada a um aplicativo, a acessibilidade pode permitir ler elementos da tela, gestos e outras interações conforme as capacidades do serviço. O Guardian não solicita acesso à sua tela, não grava toques e não ativa outros serviços.", allowAccessibility) { allowAccessibility = it }
+        consentCard("Acesso a notificações", "Consulta a lista de serviços que têm acesso a notificações. Um aplicativo autorizado pelo Android pode receber informações de notificações, inclusive dados sensíveis quando disponíveis. O Guardian não solicita acesso ao conteúdo das notificações nem lê suas mensagens.", allowNotifications) { allowNotifications = it }
+        consentCard("Shizuku", "Consulta somente se o serviço Shizuku está disponível. O Shizuku pode permitir operações com privilégios adicionais, se o usuário autorizar. Esta versão não solicita autorização privilegiada, não executa comandos e não obtém root.", allowShizukuStatus) { allowShizukuStatus = it }
+        helpCard("Respeito às suas escolhas", "Você pode recusar tudo, continuar usando o manual e voltar a esta tela a qualquer momento. Os estados consultados não são enviados a terceiros. Marcar um aplicativo com X apenas salva sua seleção local.")
+        body.addView(action("Continuar com minhas escolhas") {
+            prefs.edit().putBoolean("consent_seen", true).apply()
+            page = 0; refresh()
+        }, gap())
+        body.addView(action("Recusar todas as consultas", false) {
+            allowAccessibility = false; allowNotifications = false; allowShizukuStatus = false
+            saveConsent(); prefs.edit().putBoolean("consent_seen", true).apply()
+            page = 0; refresh()
+        }, gap())
+    }
+
+    private fun consentCard(name: String, description: String, allowed: Boolean, change: (Boolean) -> Unit) {
+        val box = card()
+        box.addView(txt(name, 17, green, true))
+        box.addView(txt(description, 14, primary))
+        val toggle = CheckBox(this).apply {
+            text = "Permitir consulta de $name"
+            setTextColor(primary)
+            buttonTintList = ColorStateList.valueOf(green)
+            isChecked = allowed
+            setOnCheckedChangeListener { _, checked -> change(checked); saveConsent() }
+        }
+        box.addView(toggle)
+        body.addView(box, gap())
+    }
+
+    private fun saveConsent() {
+        prefs.edit().putBoolean("allow_accessibility_diagnosis", allowAccessibility)
+            .putBoolean("allow_notification_diagnosis", allowNotifications)
+            .putBoolean("allow_shizuku_status", allowShizukuStatus).apply()
+        items = emptyList()
+        checkedAt = 0L
+        lastAlert = null
+        registerObservers()
+    }
+
+    private fun addAlertPanel() {
+        alertText = txt(lastAlert ?: if (!allowAccessibility && !allowNotifications) "Acompanhamento desativado por sua escolha." else "Nenhuma perda de autorização detectada nesta sessão.", 14, if (lastAlert == null) muted else amber, true)
+        val box = card()
+        box.addView(txt("ACOMPANHAMENTO", 11, green, true))
+        box.addView(alertText)
+        box.addView(action("Revisar autorizações", false) { page = 2; renderPage() })
+        body.addView(box, gap())
+    }
+
+    private fun reviewSystemPermission(accessibility: Boolean) {
+        val title = if (accessibility) "Acessibilidade" else "Acesso a notificações"
+        val explanation = if (accessibility) "Dependendo do aplicativo, essa permissão pode permitir acesso a elementos da tela e ações em seu nome. Autorize somente aplicativos de confiança." else "Um serviço autorizado pode receber informações de notificações, que podem conter dados pessoais. Autorize somente aplicativos de confiança."
+        AlertDialog.Builder(this, if (dark) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle(title)
+            .setMessage("$explanation\n\nVocê decide no Android. O Guardian apenas abre as configurações; não concede nem restaura a autorização.")
+            .setNegativeButton("Não agora", null)
+            .setPositiveButton("Abrir configurações") { _, _ -> openSettings(if (accessibility) Settings.ACTION_ACCESSIBILITY_SETTINGS else Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }
+            .show()
+    }
+
     private fun settingsPage() {
         title("Ajustes", "Controle e transparência.")
         val state = card()
         state.addView(txt("Shizuku", 18, primary, true))
-        state.addView(txt(if (shizuku) "●  Disponível" else "○  Não conectado", 14, if (shizuku) green else amber))
+        state.addView(txt(if (!allowShizukuStatus) "Consulta não permitida" else if (shizuku) "●  Disponível" else "○  Não conectado", 14, if (shizuku) green else amber))
         state.addView(txt("Esta versão não executa comandos privilegiados.", 13, muted))
         body.addView(state, gap())
         body.addView(action(if (dark) "Tema claro" else "Tema escuro", false) {
             dark = !dark; prefs.edit().putBoolean("dark", dark).apply(); build()
         }, gap())
-        body.addView(action("Configurações de acessibilidade", false) { openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS) }, gap())
-        body.addView(action("Acesso a notificações", false) { openSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }, gap())
+        body.addView(action("Minhas escolhas de privacidade") { page = 4; renderPage() }, gap())
+        body.addView(action("Configurações de acessibilidade", false) { reviewSystemPermission(true) }, gap())
+        body.addView(action("Acesso a notificações", false) { reviewSystemPermission(false) }, gap())
         val privacy = card()
         privacy.addView(txt("Privacidade e segurança", 17, primary, true))
         privacy.addView(txt("Sem envio de dados. Sem alteração automática de permissões. As novas compilações devem passar por análise de segurança antes da publicação.", 14, muted))
@@ -442,12 +533,21 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         if (!::root.isInitialized) return
-        shizuku = try { Shizuku.pingBinder() } catch (_: Exception) { false }
+        // Do not scan installed services or query Shizuku without the user's independent choices.
+        if (page == 4) return
+        shizuku = allowShizukuStatus && try { Shizuku.pingBinder() } catch (_: Exception) { false }
         readFailed = false
-        items = query(AccessibilityService.SERVICE_INTERFACE, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "Acessibilidade") +
-                query(NotificationListenerService.SERVICE_INTERFACE, "enabled_notification_listeners", "Notificações")
-        checkedAt = System.currentTimeMillis()
-        if (page == 1) { renderList(); overview?.text = timeText() } else renderPage()
+        val previous = items.associateBy { it.component to it.type }
+        items = (if (allowAccessibility) query(AccessibilityService.SERVICE_INTERFACE, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, "Acessibilidade") else emptyList()) +
+                (if (allowNotifications) query(NotificationListenerService.SERVICE_INTERFACE, "enabled_notification_listeners", "Notificações") else emptyList())
+        val lost = items.filter { it.component.packageName in selectedApps && it.enabled == false && previous[it.component to it.type]?.enabled == true }
+        if (lost.isNotEmpty()) lastAlert = lost.joinToString("\n") { "${it.label}: autorização de ${it.type} desativada. Revise nas configurações." }
+        checkedAt = if (allowAccessibility || allowNotifications || allowShizukuStatus) System.currentTimeMillis() else 0L
+        if (page == 1) {
+            renderList(); overview?.text = timeText()
+            alertText?.text = lastAlert ?: if (!allowAccessibility && !allowNotifications) "Acompanhamento desativado por sua escolha." else "Nenhuma perda de autorização detectada nesta sessão."
+            alertText?.setTextColor(if (lastAlert == null) muted else amber)
+        } else renderPage()
     }
 
     private fun query(action: String, setting: String, label: String): List<ServiceItem> {
@@ -467,7 +567,7 @@ class MainActivity : Activity() {
         }.distinctBy { it.component }
     }
 
-    private fun timeText() = if (checkedAt == 0L) "Aguardando diagnóstico…" else
+    private fun timeText() = if (!allowAccessibility && !allowNotifications && !allowShizukuStatus) "Consultas não permitidas" else if (checkedAt == 0L) "Aguardando diagnóstico…" else
         "Atualizado às ${DateFormat.getTimeInstance(DateFormat.MEDIUM).format(Date(checkedAt))}" +
             if (readFailed) " • leitura parcial" else ""
 
