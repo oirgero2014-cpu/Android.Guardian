@@ -131,7 +131,9 @@ class MainActivity : Activity() {
         window.navigationBarColor = background
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             val flags = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (dark) 0 else flags, flags)
+            window.decorView.post {
+                window.decorView.windowInsetsController?.setSystemBarsAppearance(if (dark) 0 else flags, flags)
+            }
         }
         root = column().apply { background = sceneBackground() }
         // Android 15+ draws edge-to-edge; respect the system bar and cutout insets.
