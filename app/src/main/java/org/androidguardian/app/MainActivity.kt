@@ -144,8 +144,17 @@ class MainActivity : Activity() {
         setContentView(root)
         root.requestApplyInsets()
         val header = column().apply { setPadding(dp(20), dp(14), dp(20), dp(12)) }
-        header.addView(txt("◆  ANDROID GUARDIAN", 21, green, true))
-        header.addView(txt("CENTRAL DE PERMISSÕES", 11, muted, true))
+        val brand = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val emblem = ImageView(this).apply {
+            background = glass(16); setPadding(dp(10), dp(10), dp(10), dp(10))
+            setImageDrawable(guardianSymbol()); contentDescription = "Android Guardian"
+        }
+        brand.addView(emblem, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(12) })
+        val identity = column()
+        identity.addView(txt("Android Guardian", 22, primary, true))
+        identity.addView(txt("CENTRAL DE PERMISSÕES", 10, green, true).apply { letterSpacing = 0.1f })
+        brand.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(brand)
         root.addView(header)
         val scroll = ScrollView(this).apply { isFillViewport = true; clipToPadding = false }
         body = column().apply { setPadding(dp(16), dp(6), dp(16), dp(18)) }
@@ -161,13 +170,14 @@ class MainActivity : Activity() {
         listOf("Painel", "Serviços", "Ajustes", "Ajuda").forEachIndexed { index, name ->
             val selected = page == index
             val b = Button(this).apply {
-                text = name; isAllCaps = false; textSize = 14f
+                text = name; isAllCaps = false; textSize = 13f
                 setTextColor(if (selected) this@MainActivity.background else muted)
-                backgroundTintList = ColorStateList.valueOf(if (selected) green else surface)
-                minHeight = dp(48)
+                background = buttonSurface(selected)
+                minWidth = 0; minimumWidth = 0; minHeight = dp(48)
+                setPadding(dp(4), dp(8), dp(4), dp(8))
                 setOnClickListener { val wasConsent = page == 4; page = index; if (wasConsent) { prefs.edit().putBoolean("consent_seen", true).apply(); renderPage(); refresh() } else renderPage() }
             }
-            nav.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
+            nav.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
         }
         when (page) {
             0 -> panel()
@@ -179,17 +189,16 @@ class MainActivity : Activity() {
     }
 
     private fun panel() {
-        title("Visão geral", "Seu painel de diagnóstico local.")
+        title("Seu painel", "Acompanhe as permissões que você escolheu.")
         overview = txt("", 13, muted)
         val hero = card()
-        hero.addView(txt("ESTADO DO DISPOSITIVO", 11, green, true))
+        hero.addView(txt("CONEXÃO SHIZUKU", 11, green, true).apply { letterSpacing = 0.08f })
         hero.addView(txt(if (!allowShizukuStatus) "Consulta Shizuku desativada" else if (shizuku) "Shizuku conectado" else "Shizuku desconectado", 23, primary, true))
         hero.addView(txt(if (!allowShizukuStatus) "Você pode autorizar a consulta em Ajustes." else if (shizuku) "Serviço disponível para integração." else "O diagnóstico básico continua disponível.", 13, muted))
         hero.addView(overview)
         body.addView(hero, gap())
-        addAlertPanel()
         addMonitorPanel()
-        body.addView(action("Minhas escolhas de privacidade", false) { page = 4; renderPage() }, gap())
+        addAlertPanel()
         val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val acc = items.filter { it.type == "Acessibilidade" }
         val not = items.filter { it.type == "Notificações" }
@@ -200,9 +209,10 @@ class MainActivity : Activity() {
         chosen.addView(txt("APLICATIVOS SELECIONADOS", 11, green, true))
         chosen.addView(txt("${selectedApps.size}", 28, primary, true))
         chosen.addView(txt("Lista pessoal de acompanhamento", 13, muted))
+        chosen.addView(action("Gerenciar aplicativos") { page = 1; renderPage() })
         body.addView(chosen, gap())
-        body.addView(action("Atualizar diagnóstico") { refresh() }, gap())
-        body.addView(action("Ver todos os serviços", false) { page = 1; renderPage() }, gap())
+        body.addView(action("Atualizar diagnóstico", false) { refresh() }, gap())
+        body.addView(action("Minhas escolhas de privacidade", false) { page = 4; renderPage() }, gap())
         val note = card()
         note.addView(txt("Modo de diagnóstico", 17, primary, true))
         note.addView(txt("O diagnóstico atualiza as autorizações ao abrir o app. O monitoramento em segundo plano é opcional. Autorizado não significa que o serviço está funcionando. Nenhuma permissão é modificada.", 14, muted))
@@ -263,7 +273,7 @@ class MainActivity : Activity() {
     private fun renderFilters(tabs: LinearLayout) {
         for (i in 0 until tabs.childCount) (tabs.getChildAt(i) as Button).apply {
             setTextColor(if (filter == i) this@MainActivity.background else primary)
-            backgroundTintList = ColorStateList.valueOf(if (filter == i) green else surface)
+            background = buttonSurface(filter == i)
         }
     }
 
@@ -304,6 +314,12 @@ class MainActivity : Activity() {
                 contentDescription = null
             }
             line.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(12) })
+            val icon = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageDrawable(try { packageManager.getApplicationIcon(pkg) } catch (_: Exception) { packageManager.defaultActivityIcon })
+                contentDescription = null
+            }
+            line.addView(icon, LinearLayout.LayoutParams(dp(42), dp(42)).apply { marginEnd = dp(10) })
             val info = column()
             info.addView(txt(item.label, 16, primary, true))
             info.addView(txt(item.component.packageName, 11, muted))
@@ -679,10 +695,39 @@ class MainActivity : Activity() {
         if (bold) typeface = Typeface.DEFAULT_BOLD
         setLineSpacing(dp(2).toFloat(), 1f)
     }
+    private fun guardianSymbol(): Drawable = object : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        override fun draw(canvas: Canvas) {
+            canvas.save()
+            canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+            canvas.scale(bounds.width() / 32f, bounds.height() / 32f)
+            val shield = android.graphics.Path().apply {
+                moveTo(16f, 2f); lineTo(29f, 7f); lineTo(28f, 17f)
+                quadTo(26f, 25f, 16f, 30f); quadTo(6f, 25f, 4f, 17f)
+                lineTo(3f, 7f); close()
+            }
+            paint.color = green; paint.style = Paint.Style.STROKE; paint.strokeWidth = 2.2f
+            paint.strokeJoin = Paint.Join.ROUND; paint.strokeCap = Paint.Cap.ROUND
+            canvas.drawPath(shield, paint)
+            val check = android.graphics.Path().apply { moveTo(10f, 16f); lineTo(14f, 20f); lineTo(23f, 11f) }
+            canvas.drawPath(check, paint)
+            canvas.restore()
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha; invalidateSelf() }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter; invalidateSelf() }
+        @Suppress("DEPRECATION")
+        override fun getOpacity() = PixelFormat.TRANSLUCENT
+    }
+    private fun buttonSurface(highlighted: Boolean): Drawable {
+        val fill = if (highlighted) rounded(green, 14) else glass(14)
+        return android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(if (highlighted) Color.argb(40, 0, 0, 0) else Color.argb(45, 128, 128, 128)), fill, rounded(Color.WHITE, 14))
+    }
     private fun action(label: String, highlighted: Boolean = true, click: () -> Unit) = Button(this).apply {
         text = label; textSize = 13f; isAllCaps = false; minHeight = dp(48)
+        minWidth = 0; minimumWidth = 0
+        setPadding(dp(8), dp(10), dp(8), dp(10))
         setTextColor(if (highlighted) this@MainActivity.background else primary)
-        backgroundTintList = ColorStateList.valueOf(if (highlighted) green else surface)
+        background = buttonSurface(highlighted)
         setOnClickListener { click() }
     }
 }
@@ -833,3 +878,4 @@ class GuardianMonitorService : Service() {
         super.onDestroy()
     }
 }
+
