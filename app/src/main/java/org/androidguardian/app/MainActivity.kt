@@ -6,6 +6,15 @@ import android.app.AlertDialog
 import android.net.Uri
 import android.view.accessibility.AccessibilityManager
 import android.app.Activity
+import android.app.Service
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.SharedPreferences
+import android.os.IBinder
+import android.os.Build
+import android.content.pm.ServiceInfo
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -61,6 +70,8 @@ class MainActivity : Activity() {
     private var started = false
     private var lastAlert: String? = null
     private var alertText: TextView? = null
+    private var monitorButton: Button? = null
+    private var monitorLabel: TextView? = null
     private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
     private lateinit var nav: LinearLayout
@@ -146,7 +157,7 @@ class MainActivity : Activity() {
     }
 
     private fun renderPage() {
-        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; alertText = null; visibleChecks.clear()
+        body.removeAllViews(); nav.removeAllViews(); list = null; overview = null; selectionSummary = null; alertText = null; monitorButton = null; monitorLabel = null; visibleChecks.clear()
         listOf("Painel", "Serviços", "Ajustes", "Ajuda").forEachIndexed { index, name ->
             val selected = page == index
             val b = Button(this).apply {
@@ -177,6 +188,7 @@ class MainActivity : Activity() {
         hero.addView(overview)
         body.addView(hero, gap())
         addAlertPanel()
+        addMonitorPanel()
         body.addView(action("Minhas escolhas de privacidade", false) { page = 4; renderPage() }, gap())
         val grid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val acc = items.filter { it.type == "Acessibilidade" }
@@ -193,7 +205,7 @@ class MainActivity : Activity() {
         body.addView(action("Ver todos os serviços", false) { page = 1; renderPage() }, gap())
         val note = card()
         note.addView(txt("Modo de diagnóstico", 17, primary, true))
-        note.addView(txt("As autorizações são atualizadas enquanto o app está aberto. Habilitado não significa que o serviço está funcionando. Nenhuma permissão é modificada.", 14, muted))
+        note.addView(txt("O diagnóstico atualiza as autorizações ao abrir o app. O monitoramento em segundo plano é opcional. Autorizado não significa que o serviço está funcionando. Nenhuma permissão é modificada.", 14, muted))
         body.addView(note, gap())
         overview?.text = timeText()
     }
@@ -320,7 +332,7 @@ class MainActivity : Activity() {
         helpCard("5. Shizuku",
             "É uma ponte para acesso autorizado a certas APIs do Android. Quando aparece conectado, o Guardian detectou o serviço; isso não significa que tenha privilégios de root. Esta versão apenas consulta estados e não executa comandos privilegiados.")
         helpCard("6. Segurança e limites",
-            "O Guardian não lê o conteúdo de mensagens, não registra toques, não altera permissões e não impede desativações do sistema. O diagnóstico é atualizado enquanto o Guardian está aberto; ainda não há monitoramento contínuo em segundo plano.")
+            "O Guardian não lê o conteúdo de mensagens, não registra toques, não altera permissões e não impede desativações do sistema. O monitoramento opcional em segundo plano exibe uma notificação e pode ser interrompido por você ou pelo Android.")
         helpCard("7. Exemplo prático",
             "Se o painel de volume ou um leitor de tela parar de funcionar, consulte o respectivo serviço. Se estiver autorizado, o problema também pode envolver a conexão do serviço, uma falha do aplicativo ou restrições de bateria. O estado da autorização sozinho não identifica a causa.")
         body.addView(action("Abrir lista de serviços") { page = 1; renderPage() }, gap())
@@ -444,7 +456,7 @@ class MainActivity : Activity() {
 
     private fun consentPage() {
         title("Você está no controle", "Escolha o que o Android Guardian pode consultar. Nenhuma opção é obrigatória.")
-        helpCard("Nosso objetivo", "Acompanhar aplicativos que dependem de permissões especiais e identificar quando uma autorização muda. Nesta versão, a consulta é local e funciona enquanto o Guardian está aberto. Ele não intercepta decisões de segurança do Android nem reativa permissões automaticamente.")
+        helpCard("Nosso objetivo", "Acompanhar aplicativos que dependem de permissões especiais e identificar quando uma autorização muda. A consulta é local; você pode ativar separadamente o acompanhamento em segundo plano com notificação visível. Ele não intercepta decisões de segurança do Android nem reativa permissões automaticamente.")
         consentCard("Acessibilidade", "Consulta quais serviços estão instalados e autorizados. Quando autorizada a um aplicativo, a acessibilidade pode permitir ler elementos da tela, gestos e outras interações conforme as capacidades do serviço. O Guardian não solicita acesso à sua tela, não grava toques e não ativa outros serviços.", allowAccessibility) { allowAccessibility = it }
         consentCard("Acesso a notificações", "Consulta a lista de serviços que têm acesso a notificações. Um aplicativo autorizado pelo Android pode receber informações de notificações, inclusive dados sensíveis quando disponíveis. O Guardian não solicita acesso ao conteúdo das notificações nem lê suas mensagens.", allowNotifications) { allowNotifications = it }
         consentCard("Shizuku", "Consulta somente se o serviço Shizuku está disponível. O Shizuku pode permitir operações com privilégios adicionais, se o usuário autorizar. Esta versão não solicita autorização privilegiada, não executa comandos e não obtém root.", allowShizukuStatus) { allowShizukuStatus = it }
@@ -483,6 +495,68 @@ class MainActivity : Activity() {
         checkedAt = 0L
         lastAlert = null
         registerObservers()
+        if (!allowAccessibility && !allowNotifications) stopService(Intent(this, GuardianMonitorService::class.java))
+    }
+
+    private fun addMonitorPanel() {
+        val box = card()
+        box.addView(txt("MONITORAMENTO EM SEGUNDO PLANO", 11, green, true))
+        monitorLabel = txt("", 14, primary, true)
+        box.addView(monitorLabel)
+        box.addView(txt("Acompanha apenas os aplicativos marcados e as categorias autorizadas. Exibe uma notificação permanente enquanto está ativo; não restaura permissões.", 13, muted))
+        monitorButton = action("Iniciar monitoramento") {
+            if (GuardianMonitorService.running) {
+                stopService(Intent(this, GuardianMonitorService::class.java))
+                Handler(Looper.getMainLooper()).postDelayed({ updateMonitorPanel() }, 350)
+            } else confirmMonitor()
+        }
+        box.addView(monitorButton)
+        body.addView(box, gap())
+        updateMonitorPanel()
+    }
+
+    private fun updateMonitorPanel() {
+        val active = GuardianMonitorService.running
+        monitorLabel?.text = if (active) "●  Monitoramento ativo" else "○  Monitoramento parado"
+        monitorLabel?.setTextColor(if (active) green else muted)
+        monitorButton?.text = if (active) "Parar monitoramento" else "Iniciar monitoramento"
+    }
+
+    private fun confirmMonitor() {
+        if ((!allowAccessibility && !allowNotifications) || selectedApps.isEmpty()) {
+            android.widget.Toast.makeText(this, "Autorize uma consulta e marque pelo menos um aplicativo.", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        AlertDialog.Builder(this, if (dark) android.R.style.Theme_Material_Dialog_Alert else android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setTitle("Iniciar acompanhamento")
+            .setMessage("O Guardian consultará apenas estados de autorização dos aplicativos marcados, mesmo com a tela fechada. A notificação de acompanhamento estará visível e poderá ser usada para parar. Nenhuma permissão será concedida ou restaurada. O Android pode interromper o serviço.")
+            .setNegativeButton("Não permitir", null)
+            .setPositiveButton("Permitir monitoramento") { _, _ ->
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                    requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 71)
+                else startMonitor()
+            }.show()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 71 && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startMonitor()
+        else if (requestCode == 71) android.widget.Toast.makeText(this, "Sem notificações, o acompanhamento em segundo plano não será iniciado.", android.widget.Toast.LENGTH_LONG).show()
+    }
+
+    private fun startMonitor() {
+        if ((!allowAccessibility && !allowNotifications) || selectedApps.isEmpty()) return
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager?.areNotificationsEnabled() != true) {
+            android.widget.Toast.makeText(this, "Ative as notificações do Guardian para usar esta função.", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            startForegroundService(Intent(this, GuardianMonitorService::class.java))
+            Handler(Looper.getMainLooper()).postDelayed({ updateMonitorPanel() }, 800)
+        } catch (_: Exception) {
+            android.widget.Toast.makeText(this, "O Android não permitiu iniciar o acompanhamento.", android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun addAlertPanel() {
@@ -515,6 +589,7 @@ class MainActivity : Activity() {
         body.addView(action(if (dark) "Tema claro" else "Tema escuro", false) {
             dark = !dark; prefs.edit().putBoolean("dark", dark).apply(); build()
         }, gap())
+        addMonitorPanel()
         body.addView(action("Minhas escolhas de privacidade") { page = 4; renderPage() }, gap())
         body.addView(action("Configurações de acessibilidade", false) { reviewSystemPermission(true) }, gap())
         body.addView(action("Acesso a notificações", false) { reviewSystemPermission(false) }, gap())
@@ -609,5 +684,152 @@ class MainActivity : Activity() {
         setTextColor(if (highlighted) this@MainActivity.background else primary)
         backgroundTintList = ColorStateList.valueOf(if (highlighted) green else surface)
         setOnClickListener { click() }
+    }
+}
+
+
+/** Read-only, user-started foreground monitoring. Never writes secure settings. */
+class GuardianMonitorService : Service() {
+    companion object {
+        @Volatile var running = false
+            private set
+        private const val STATUS_CHANNEL = "guardian_monitor"
+        private const val ALERT_CHANNEL = "guardian_permission_alerts"
+        private const val STATUS_ID = 401
+        private const val ALERT_ID = 402
+        private const val STOP = "org.androidguardian.app.STOP_MONITOR"
+    }
+    private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("guardian_ui", MODE_PRIVATE) }
+    private val manager by lazy { requireNotNull(getSystemService(NotificationManager::class.java)) }
+    private val baseline = mutableMapOf<String, Set<ComponentName>>()
+    private var initialized = false
+    private val observer = object : ContentObserver(handler) {
+        override fun onChange(selfChange: Boolean) { if (running) inspect() }
+    }
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key in setOf("allow_accessibility_diagnosis", "allow_notification_diagnosis", "selected_apps")) {
+            // Reset comparison after a change of scope; never treat a privacy choice as a loss.
+            handler.post {
+                if (running) {
+                    baseline.clear()
+                    manager.cancel(ALERT_ID)
+                    if (configureObservers()) inspect() else stopSelf()
+                }
+            }
+        }
+    }
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(STATUS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+                stopSelf(); return
+            }
+            inspect()
+            handler.postDelayed(this, 60_000L)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == STOP) { stopSelf(); return START_NOT_STICKY }
+        if (initialized) return START_NOT_STICKY
+        try {
+            manager.createNotificationChannel(NotificationChannel(STATUS_CHANNEL, "Acompanhamento do Guardian", NotificationManager.IMPORTANCE_LOW))
+            manager.createNotificationChannel(NotificationChannel(ALERT_CHANNEL, "Alterações de autorizações", NotificationManager.IMPORTANCE_DEFAULT))
+            if (!manager.areNotificationsEnabled() || manager.getNotificationChannel(STATUS_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+                stopSelf(); return START_NOT_STICKY
+            }
+            val status = statusNotification()
+            if (Build.VERSION.SDK_INT >= 34) startForeground(STATUS_ID, status, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            else startForeground(STATUS_ID, status)
+            initialized = true
+            running = true
+            prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+            if (!configureObservers()) { stopSelf(); return START_NOT_STICKY }
+            inspect()
+            handler.postDelayed(tick, 60_000L)
+        } catch (_: Exception) { stopSelf() }
+        return START_NOT_STICKY
+    }
+
+    private fun settingsToWatch(): List<Pair<String, String>> = buildList {
+        if (prefs.getBoolean("allow_accessibility_diagnosis", false)) add(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES to "Acessibilidade")
+        if (prefs.getBoolean("allow_notification_diagnosis", false)) add("enabled_notification_listeners" to "Notificações")
+    }
+
+    private fun configureObservers(): Boolean {
+        contentResolver.unregisterContentObserver(observer)
+        val settings = settingsToWatch()
+        if (settings.isEmpty() || prefs.getStringSet("selected_apps", emptySet()).isNullOrEmpty()) return false
+        settings.forEach {
+            try { contentResolver.registerContentObserver(Settings.Secure.getUriFor(it.first), false, observer) }
+            catch (_: Exception) { /* Periodic read remains available. */ }
+        }
+        return true
+    }
+
+    private fun inspect() {
+        val chosen = prefs.getStringSet("selected_apps", emptySet()).orEmpty().toSet()
+        val categories = settingsToWatch()
+        if (chosen.isEmpty() || categories.isEmpty() || !manager.areNotificationsEnabled()) { stopSelf(); return }
+        val lost = mutableListOf<String>()
+        categories.forEach { (setting, category) ->
+            val current = try {
+                Settings.Secure.getString(contentResolver, setting).orEmpty().split(':')
+                    .mapNotNull { ComponentName.unflattenFromString(it) }.filter { it.packageName in chosen }.toSet()
+            } catch (_: Exception) { null }
+            if (current != null) {
+                val previous = baseline.put(setting, current)
+                previous?.minus(current)?.forEach { component ->
+                    // Do not treat an uninstalled package as a permission revocation.
+                    val label = try {
+                        packageManager.getApplicationLabel(packageManager.getApplicationInfo(component.packageName, 0)).toString()
+                    } catch (_: Exception) { null }
+                    if (label != null) lost.add("$label • $category")
+                }
+            }
+        }
+        if (lost.isNotEmpty()) {
+            val message = lost.distinct().take(5).joinToString("\n")
+            val notification = Notification.Builder(this, ALERT_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle("Autorização alterada")
+                .setContentText("Revise os aplicativos selecionados")
+                .setStyle(Notification.BigTextStyle().bigText("Autorização deixou de constar:\n$message\nAbra o Guardian para revisar."))
+                .setContentIntent(openApp())
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setAutoCancel(true).build()
+            try { manager.notify(ALERT_ID, notification) } catch (_: SecurityException) { stopSelf() }
+        }
+    }
+
+    private fun openApp(): PendingIntent = PendingIntent.getActivity(this, 1,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+
+    private fun statusNotification(): Notification {
+        val stop = PendingIntent.getService(this, 2, Intent(this, GuardianMonitorService::class.java).setAction(STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, STATUS_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setContentTitle("Android Guardian")
+            .setContentText("Acompanhamento de autorizações ativo")
+            .setContentIntent(openApp())
+            .setOngoing(true).setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .addAction(Notification.Action.Builder(android.R.drawable.ic_menu_close_clear_cancel, "Parar", stop).build())
+            .build()
+    }
+
+    override fun onDestroy() {
+        running = false
+        handler.removeCallbacksAndMessages(null)
+        contentResolver.unregisterContentObserver(observer)
+        prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        manager.cancel(ALERT_ID)
+        if (initialized) stopForeground(STOP_FOREGROUND_REMOVE)
+        super.onDestroy()
     }
 }
